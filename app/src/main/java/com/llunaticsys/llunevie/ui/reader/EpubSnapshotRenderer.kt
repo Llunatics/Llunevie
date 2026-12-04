@@ -15,6 +15,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.drawscope.CanvasDrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
@@ -41,6 +42,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.llunaticsys.llunevie.data.ReaderMemoryBudget
 import com.llunaticsys.llunevie.data.local.HighlightNoteEntity
 import com.llunaticsys.llunevie.data.local.UserPreferencesState
 import com.llunaticsys.llunevie.data.parser.EpubNativeParser
@@ -123,15 +125,39 @@ fun getReaderFontFamily(context: Context? = null, name: String, fontWeight: Int 
     }
 }
 
-// Byte-bounded in-memory snapshot bitmap cache for instant 0ms page turns (48 MB max, size in KB).
-// A full-screen 1080x2400 ARGB_8888 ImageBitmap is ~10.1 MB (~10,125 KB), so 48 MB (49,152 KB)
-// holds 4–5 full-screen snapshots (prev, current, next, plus recent turn) while strictly capping heap usage.
-internal val epubSnapshotCache = object : LruCache<String, ImageBitmap>(48 * 1024) {
+// Heap-aware byte-bounded snapshot bitmap cache for instant page turns (size in KB).
+internal val epubSnapshotCache = object : LruCache<String, ImageBitmap>(ReaderMemoryBudget.current().epubSnapshotKb) {
     override fun sizeOf(key: String, value: ImageBitmap): Int =
         (value.asAndroidBitmap().allocationByteCount / 1024).coerceAtLeast(1)
 }
 
 internal val snapshotRenderMutex = Mutex()
+
+private fun createFallbackSnapshotBitmap(bgColor: Color): ImageBitmap =
+    Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888).apply {
+        eraseColor(bgColor.toArgb())
+    }.asImageBitmap()
+
+private inline fun renderSnapshotWithOomRecovery(
+    cacheKey: String?,
+    bgColor: Color,
+    render: () -> ImageBitmap
+): ImageBitmap {
+    val rendered = try {
+        render()
+    } catch (_: OutOfMemoryError) {
+        epubSnapshotCache.evictAll()
+        try {
+            render()
+        } catch (_: OutOfMemoryError) {
+            return createFallbackSnapshotBitmap(bgColor)
+        }
+    }
+    if (cacheKey != null) {
+        epubSnapshotCache.put(cacheKey, rendered)
+    }
+    return rendered
+}
 
 fun clearEpubSnapshotCache(evictAll: Boolean = true) {
     if (evictAll) {
@@ -511,35 +537,75 @@ internal suspend fun renderCachedEpubPageSnapshot(
             if (cacheKey != null) {
                 epubSnapshotCache.get(cacheKey)?.let { return@withLock it }
             }
-            renderEpubPageSnapshot(
-                textMeasurer = textMeasurer,
-                widthPx = widthPx,
-                heightPx = heightPx,
-                density = density,
-                chapterTitle = chapterTitle,
-                pageText = pageText,
-                bgColor = bgColor,
-                pageTextStyle = pageTextStyle,
-                padX = padX,
-                padTop = padTop,
-                padBottom = padBottom,
-                showChapterHeader = showChapterHeader,
-                isCover = isCover,
-                highlights = highlights,
-                chapterIndex = chapterIndex,
-                pageIndex = pageIndex,
-                palette = palette,
-                prefs = prefs
-            ).also { rendered ->
-                if (cacheKey != null) {
-                    epubSnapshotCache.put(cacheKey, rendered)
-                }
+            renderSnapshotWithOomRecovery(cacheKey = cacheKey, bgColor = bgColor) {
+                renderEpubPageSnapshotOnce(
+                    textMeasurer = textMeasurer,
+                    widthPx = widthPx,
+                    heightPx = heightPx,
+                    density = density,
+                    chapterTitle = chapterTitle,
+                    pageText = pageText,
+                    bgColor = bgColor,
+                    pageTextStyle = pageTextStyle,
+                    padX = padX,
+                    padTop = padTop,
+                    padBottom = padBottom,
+                    showChapterHeader = showChapterHeader,
+                    isCover = isCover,
+                    highlights = highlights,
+                    chapterIndex = chapterIndex,
+                    pageIndex = pageIndex,
+                    palette = palette,
+                    prefs = prefs
+                )
             }
         }
     }
 }
 
 internal fun renderEpubPageSnapshot(
+    textMeasurer: TextMeasurer,
+    widthPx: Int,
+    heightPx: Int,
+    density: Density,
+    chapterTitle: String,
+    pageText: String,
+    bgColor: Color,
+    pageTextStyle: TextStyle,
+    padX: Float,
+    padTop: Float,
+    padBottom: Float = 0f,
+    showChapterHeader: Boolean = false,
+    isCover: Boolean,
+    highlights: List<HighlightNoteEntity>,
+    chapterIndex: Int,
+    pageIndex: Int,
+    palette: LluneviePalette,
+    prefs: UserPreferencesState? = null
+): ImageBitmap = renderSnapshotWithOomRecovery(cacheKey = null, bgColor = bgColor) {
+    renderEpubPageSnapshotOnce(
+        textMeasurer = textMeasurer,
+        widthPx = widthPx,
+        heightPx = heightPx,
+        density = density,
+        chapterTitle = chapterTitle,
+        pageText = pageText,
+        bgColor = bgColor,
+        pageTextStyle = pageTextStyle,
+        padX = padX,
+        padTop = padTop,
+        padBottom = padBottom,
+        showChapterHeader = showChapterHeader,
+        isCover = isCover,
+        highlights = highlights,
+        chapterIndex = chapterIndex,
+        pageIndex = pageIndex,
+        palette = palette,
+        prefs = prefs
+    )
+}
+
+private fun renderEpubPageSnapshotOnce(
     textMeasurer: TextMeasurer,
     widthPx: Int,
     heightPx: Int,
@@ -724,35 +790,75 @@ internal suspend fun renderCachedTwoPageSpreadSnapshot(
             if (cacheKey != null) {
                 epubSnapshotCache.get(cacheKey)?.let { return@withLock it }
             }
-            renderTwoPageSpreadSnapshot(
-                textMeasurer = textMeasurer,
-                widthPx = widthPx,
-                heightPx = heightPx,
-                density = density,
-                leftPageIndex = leftPageIndex,
-                rightPageIndex = rightPageIndex,
-                leftHeader = leftHeader,
-                rightHeader = rightHeader,
-                leftText = leftText,
-                rightText = rightText,
-                leftPdfBitmap = leftPdfBitmap,
-                rightPdfBitmap = rightPdfBitmap,
-                bgColor = bgColor,
-                pageTextStyle = pageTextStyle,
-                palette = palette,
-                prefs = prefs,
-                leftColorFilter = leftColorFilter,
-                rightColorFilter = rightColorFilter
-            ).also { rendered ->
-                if (cacheKey != null) {
-                    epubSnapshotCache.put(cacheKey, rendered)
-                }
+            renderSnapshotWithOomRecovery(cacheKey = cacheKey, bgColor = bgColor) {
+                renderTwoPageSpreadSnapshotOnce(
+                    textMeasurer = textMeasurer,
+                    widthPx = widthPx,
+                    heightPx = heightPx,
+                    density = density,
+                    leftPageIndex = leftPageIndex,
+                    rightPageIndex = rightPageIndex,
+                    leftHeader = leftHeader,
+                    rightHeader = rightHeader,
+                    leftText = leftText,
+                    rightText = rightText,
+                    leftPdfBitmap = leftPdfBitmap,
+                    rightPdfBitmap = rightPdfBitmap,
+                    bgColor = bgColor,
+                    pageTextStyle = pageTextStyle,
+                    palette = palette,
+                    prefs = prefs,
+                    leftColorFilter = leftColorFilter,
+                    rightColorFilter = rightColorFilter
+                )
             }
         }
     }
 }
 
 internal fun renderTwoPageSpreadSnapshot(
+    textMeasurer: TextMeasurer,
+    widthPx: Int,
+    heightPx: Int,
+    density: Density,
+    leftPageIndex: Int,
+    rightPageIndex: Int,
+    leftHeader: String,
+    rightHeader: String,
+    leftText: String,
+    rightText: String,
+    leftPdfBitmap: Bitmap?,
+    rightPdfBitmap: Bitmap?,
+    bgColor: Color,
+    pageTextStyle: TextStyle,
+    palette: LluneviePalette,
+    prefs: UserPreferencesState? = null,
+    leftColorFilter: android.graphics.ColorMatrixColorFilter? = null,
+    rightColorFilter: android.graphics.ColorMatrixColorFilter? = null
+): ImageBitmap = renderSnapshotWithOomRecovery(cacheKey = null, bgColor = bgColor) {
+    renderTwoPageSpreadSnapshotOnce(
+        textMeasurer = textMeasurer,
+        widthPx = widthPx,
+        heightPx = heightPx,
+        density = density,
+        leftPageIndex = leftPageIndex,
+        rightPageIndex = rightPageIndex,
+        leftHeader = leftHeader,
+        rightHeader = rightHeader,
+        leftText = leftText,
+        rightText = rightText,
+        leftPdfBitmap = leftPdfBitmap,
+        rightPdfBitmap = rightPdfBitmap,
+        bgColor = bgColor,
+        pageTextStyle = pageTextStyle,
+        palette = palette,
+        prefs = prefs,
+        leftColorFilter = leftColorFilter,
+        rightColorFilter = rightColorFilter
+    )
+}
+
+private fun renderTwoPageSpreadSnapshotOnce(
     textMeasurer: TextMeasurer,
     widthPx: Int,
     heightPx: Int,

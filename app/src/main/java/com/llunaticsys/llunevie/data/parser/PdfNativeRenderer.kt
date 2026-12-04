@@ -22,6 +22,7 @@ import android.text.style.ForegroundColorSpan
 import android.text.style.LeadingMarginSpan
 import android.text.style.RelativeSizeSpan
 import android.util.LruCache
+import com.llunaticsys.llunevie.data.ReaderMemoryBudget
 import com.llunaticsys.llunevie.data.local.BookChapterEntity
 import com.llunaticsys.llunevie.data.local.BookEntity
 import com.llunaticsys.llunevie.normalizeTranslationLangCode
@@ -169,14 +170,14 @@ object PdfNativeRenderer {
         }
     }
 
-    // Byte-bounded in-memory Bitmap LRU Cache for raw PDF pages (48 MB max, size in KB)
-    private val pageBitmapCache = object : LruCache<String, Bitmap>(48 * 1024) {
+    // Heap-aware byte-bounded Bitmap LRU cache for raw PDF pages (size in KB)
+    private val pageBitmapCache = object : LruCache<String, Bitmap>(ReaderMemoryBudget.current().pdfPageBitmapKb) {
         override fun sizeOf(key: String, value: Bitmap): Int =
             (value.allocationByteCount / 1024).coerceAtLeast(1)
     }
 
-    // Byte-bounded in-memory Bitmap LRU Cache for translated PDF page bitmaps (32 MB max, size in KB)
-    val translatedPdfBitmapCache = object : LruCache<String, Bitmap>(32 * 1024) {
+    // Heap-aware byte-bounded Bitmap LRU cache for translated PDF pages (size in KB)
+    val translatedPdfBitmapCache = object : LruCache<String, Bitmap>(ReaderMemoryBudget.current().translatedPdfBitmapKb) {
         override fun sizeOf(key: String, value: Bitmap): Int =
             (value.allocationByteCount / 1024).coerceAtLeast(1)
     }
@@ -215,8 +216,8 @@ object PdfNativeRenderer {
 
     private val aspectRatioCache = ConcurrentHashMap<String, Float>()
 
-    // Byte-bounded high-resolution in-memory Bitmap LRU Cache for the full-screen illustration viewer (24 MB max, size in KB)
-    private val highResIllustCache = object : LruCache<String, Bitmap>(24 * 1024) {
+    // Heap-aware byte-bounded high-resolution Bitmap LRU cache for the full-screen illustration viewer (size in KB)
+    private val highResIllustCache = object : LruCache<String, Bitmap>(ReaderMemoryBudget.current().pdfHighResIllustKb) {
         override fun sizeOf(key: String, value: Bitmap): Int =
             (value.allocationByteCount / 1024).coerceAtLeast(1)
     }
@@ -598,17 +599,22 @@ object PdfNativeRenderer {
             ?: renderPage(pdfFilePath, pageIndex, targetWidthPx)
             ?: return null
 
-        val effectiveIsIllust = isIllustrationPage || isIllustrationOrArtworkPage(origBmp, pageIndex)
+        return try {
+            val effectiveIsIllust = isIllustrationPage || isIllustrationOrArtworkPage(origBmp, pageIndex)
 
-        val rendered = renderTranslatedPdfPageBitmap(
-            origBmp = origBmp,
-            blocks = blocks,
-            translatedTexts = translatedTexts,
-            displayMode = displayMode,
-            isIllustrationPage = effectiveIsIllust
-        )
-        translatedPdfBitmapCache.put(cacheKey, rendered)
-        return rendered
+            val rendered = renderTranslatedPdfPageBitmap(
+                origBmp = origBmp,
+                blocks = blocks,
+                translatedTexts = translatedTexts,
+                displayMode = displayMode,
+                isIllustrationPage = effectiveIsIllust
+            )
+            translatedPdfBitmapCache.put(cacheKey, rendered)
+            rendered
+        } catch (_: OutOfMemoryError) {
+            translatedPdfBitmapCache.evictAll()
+            origBmp.takeUnless { it.isRecycled }
+        }
     }
 
     val LEADING_BULLET_REGEX = Regex(
@@ -1197,6 +1203,13 @@ object PdfNativeRenderer {
             pageParagraphBlocksCache.evictAll()
             translatedPdfBitmapCache.evictAll()
         }
+    }
+
+    fun trimMemoryCaches() {
+        pageBitmapCache.trimToSize(pageBitmapCache.maxSize() / 2)
+        translatedPdfBitmapCache.trimToSize(translatedPdfBitmapCache.maxSize() / 2)
+        highResIllustCache.trimToSize(highResIllustCache.maxSize() / 2)
+        pageParagraphBlocksCache.trimToSize(pageParagraphBlocksCache.maxSize() / 2)
     }
 
     fun clearMemoryCaches(evictPageBitmaps: Boolean = true) {

@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.util.LruCache
+import com.llunaticsys.llunevie.data.ReaderMemoryBudget
 import com.llunaticsys.llunevie.data.local.BookChapterEntity
 import com.llunaticsys.llunevie.data.local.BookEntity
 import com.llunaticsys.llunevie.ui.components.normalizeBookTitle
@@ -34,10 +35,14 @@ object EpubNativeParser {
     private const val MAX_SINGLE_ENTRY_BYTES = 16L * 1024L * 1024L // 16 MB per entry cap
     private const val MAX_CUMULATIVE_EPUB_BYTES = 64L * 1024L * 1024L // 64 MB cumulative budget
 
-    // Byte-bounded in-memory LRU Cache for EPUB illustration images (24 MB max, size in KB)
-    private val fullResImageCache = object : LruCache<String, Bitmap>(24 * 1024) {
+    // Heap-aware byte-bounded LRU cache for EPUB illustration images (size in KB)
+    private val fullResImageCache = object : LruCache<String, Bitmap>(ReaderMemoryBudget.current().epubFullResImageKb) {
         override fun sizeOf(key: String, value: Bitmap): Int =
             (value.allocationByteCount / 1024).coerceAtLeast(1)
+    }
+
+    fun trimMemoryCaches() {
+        fullResImageCache.trimToSize(fullResImageCache.maxSize() / 2)
     }
 
     fun clearMemoryCaches() {
